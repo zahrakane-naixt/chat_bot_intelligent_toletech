@@ -1,0 +1,20 @@
+# Environnement virtuel
+venv/
+mon_env/
+env/
+
+# Variables d'environnement (clés API, mots de passe)
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
