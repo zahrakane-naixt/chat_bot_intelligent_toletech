@@ -6,7 +6,8 @@ from app.services import agent_service
 from app.services import admin_service
 from app.services import agriculteur_service
 
-# Schémas des outils au format attendu par l'API Anthropic (tool use).
+# Schémas des outils (nom, description, input_schema au format JSON Schema).
+# Ils sont convertis pour Gemini par `to_gemini_declarations` (en bas du fichier).
 # Chaque "name" doit correspondre à une clé dans TOOL_FUNCTIONS ci-dessous.
 PROPRIETAIRE_TOOLS = [
     {
@@ -517,3 +518,26 @@ TOOL_FUNCTIONS = {
     "list_my_reservations": agriculteur_service.list_my_reservations,
     "list_available_transporters": agriculteur_service.list_available_transporters,
 }
+
+
+def to_gemini_declarations(tools: list[dict], blocking: bool = False) -> list[dict]:
+    """
+    Convertit les schémas d'outils (`input_schema`) en déclarations de fonctions
+    Gemini (`parameters`). Gemini refuse un objet de paramètres sans propriétés :
+    pour un outil sans argument, on omet donc `parameters`.
+    `blocking=True` (API Live) : le modèle attend le résultat de l'outil avant de
+    répondre ; sans cela, gemini-3.8-live appelle les outils en mode asynchrone.
+    """
+    declarations = []
+    for tool in tools:
+        decl = {"name": tool["name"], "description": tool["description"]}
+        schema = tool.get("input_schema") or {}
+        if schema.get("properties"):
+            parameters = {"type": "object", "properties": schema["properties"]}
+            if schema.get("required"):
+                parameters["required"] = list(schema["required"])
+            decl["parameters"] = parameters
+        if blocking:
+            decl["behavior"] = "BLOCKING"
+        declarations.append(decl)
+    return declarations
