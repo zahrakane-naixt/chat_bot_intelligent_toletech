@@ -4,6 +4,9 @@ from bson import ObjectId
 from pymongo.database import Database
 
 
+MAX_LIST_ROWS = 50  # plafond de lignes renvoyées au modèle (économie de tokens)
+
+
 def _owner_filter(owner_id: str) -> dict:
     return {"owner": ObjectId(owner_id)}
 
@@ -28,11 +31,12 @@ def list_storages(db: Database, owner_id: str) -> list[dict]:
             "isAvailable": 1,
             "acceptedProducts": 1,
         },
-    )
+    ).limit(MAX_LIST_ROWS)
     results = []
     for doc in cursor:
         doc["_id"] = str(doc["_id"])
         results.append(doc)
+        print(f"Here are the results:{results}")
     return results
 
 

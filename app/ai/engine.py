@@ -1,11 +1,18 @@
 import json
+import time
 from typing import Any
 
-import anthropic
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
 from pymongo.database import Database
 
-from app.ai.tools import TOOL_FUNCTIONS
+from app.ai.languages import DEFAULT_LANGUAGE, language_directive
+from app.ai.tools import TOOL_FUNCTIONS, to_gemini_declarations
 from app.config import settings
+from app.logging_config import clip, get_logger
+
+logger = get_logger("ai")
 
 PROPRIETAIRE_SYSTEM_PROMPT = """Tu es l'assistant virtuel d'un propriétaire de chambres froides \
 sur Toletech, une plateforme agricole sénégalaise qui met en relation propriétaires \
@@ -83,32 +90,108 @@ de question."""
 
 MAX_TOOL_ITERATIONS = 5  # sécurité anti-boucle infinie
 
-_client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+UNAVAILABLE_MESSAGE = "Le service d'IA est momentanément surchargé ou indisponible. Réessayez dans une minute."
+
+_client = genai.Client(
+    api_key=settings.gemini_api_key,
+    http_options=types.HttpOptions(timeout=settings.gemini_timeout_seconds * 1000),
+)
+
+
+_RETRYABLE = {429, 500, 502, 503, 504}  # surcharge / panne passagère côté Google
+
+
+def _generate(contents: list, config: types.GenerateContentConfig):
+    """
+    Appelle Gemini ; en cas d'erreur passagère (503 « high demand », 504, 429...),
+    réessaie le modèle principal avec une courte attente, puis essaie les modèles
+    de secours dans l'ordre. Les erreurs définitives (400, 401, 403...) sont
+    relancées tout de suite.
+    """
+    fallbacks = [m.strip() for m in settings.gemini_fallback_models.split(",") if m.strip()]
+    models = [settings.gemini_model] + [m for m in fallbacks if m != settings.gemini_model]
+
+    last_exc: genai_errors.APIError | None = None
+    for index, model in enumerate(models):
+        attempts = settings.gemini_retries + 1 if index == 0 else 1
+        for attempt in range(1, attempts + 1):
+            started = time.perf_counter()
+            try:
+                response = _client.models.generate_content(
+                    model=model, contents=contents, config=config
+                )
+            except genai_errors.APIError as exc:
+                last_exc = exc
+                code = getattr(exc, "code", None)
+                logger.warning(
+                    "Gemini (%s) erreur %s après %.1fs (essai %d/%d) : %s",
+                    model, code, time.perf_counter() - started, attempt, attempts,
+                    str(exc)[:120],
+                )
+                if code not in _RETRYABLE:
+                    raise
+                if attempt < attempts:
+                    time.sleep(attempt)  # 1 s, puis 2 s...
+                continue
+            if index > 0:
+                logger.warning("réponse obtenue avec le modèle de SECOURS %s", model)
+            logger.info("Gemini (%s) a répondu en %.1fs", model, time.perf_counter() - started)
+            return response
+    assert last_exc is not None
+    raise last_exc
 
 
 def _execute_tool(db: Database, user_id: str, tool_name: str, tool_input: dict) -> Any:
     func = TOOL_FUNCTIONS.get(tool_name)
     if func is None:
+        logger.warning("outil inconnu demandé par le modèle : %s", tool_name)
         return {"error": f"Outil inconnu : {tool_name}"}
+    started = time.perf_counter()
     try:
-        return func(db, user_id, **tool_input)
+        result = func(db, user_id, **tool_input)
     except Exception as exc:  # noqa: BLE001
+        logger.exception("outil %s(%s) a échoué", tool_name, tool_input)
         return {"error": f"Erreur lors de l'exécution de l'outil : {exc}"}
+    logger.info(
+        "outil %s(%s) -> OK en %.0f ms (%d car.)",
+        tool_name,
+        tool_input,
+        (time.perf_counter() - started) * 1000,
+        len(json.dumps(result, default=str)),
+    )
+    return result
 
 
-def _with_cache_breakpoint(tools: list[dict]) -> list[dict]:
+def trim_history(history: list[dict], max_turns: int | None = None) -> list[dict]:
     """
-    Marque le dernier outil de la liste avec un point de cache (cache_control).
-    Anthropic met alors en cache tout ce qui précède ce point (system + tous
-    les outils) : les appels suivants avec le même contenu ne paient que
-    ~10% du prix normal pour cette portion, au lieu de la repayer en entier.
-    Ne modifie jamais la liste d'origine (on copie avant de modifier).
+    Fenêtre glissante : ne garde que les `max_turns` derniers échanges
+    (1 échange = 1 message user + 1 réponse assistant). L'historique renvoyé
+    commence toujours par un message `user`, comme l'exige l'API.
     """
-    if not tools:
-        return tools
-    tools_copy = [dict(t) for t in tools]
-    tools_copy[-1]["cache_control"] = {"type": "ephemeral"}
-    return tools_copy
+    max_turns = settings.history_max_turns if max_turns is None else max_turns
+    trimmed = history[-2 * max_turns :] if max_turns > 0 else []
+    while trimmed and trimmed[0].get("role") != "user":
+        trimmed = trimmed[1:]
+    return trimmed
+
+
+def _truncate(text: str, max_chars: int | None = None) -> str:
+    """Plafonne un résultat d'outil pour limiter les tokens d'entrée."""
+    max_chars = settings.tool_result_max_chars if max_chars is None else max_chars
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "... [résultat tronqué : liste incomplète]"
+
+
+def _history_to_contents(history: list[dict]) -> list[types.Content]:
+    """Convertit l'historique texte (user/assistant) au format Gemini (user/model)."""
+    return [
+        types.Content(
+            role="model" if m.get("role") == "assistant" else "user",
+            parts=[types.Part.from_text(text=m["content"])],
+        )
+        for m in history
+    ]
 
 
 def ask_ai(
@@ -117,60 +200,85 @@ def ask_ai(
     message: str,
     tools: list[dict],
     system_prompt: str,
+    history: list[dict] | None = None,
+    language: str = DEFAULT_LANGUAGE,
 ) -> dict:
     """
-    Envoie le message au modèle avec le jeu d'outils fourni (spécifique au
-    rôle de l'utilisateur), exécute les outils que le modèle choisit
-    d'appeler, et renvoie sa réponse finale.
+    Envoie le message au modèle (précédé de l'historique de la session) avec
+    le jeu d'outils spécifique au rôle, exécute les outils que le modèle
+    choisit d'appeler, et renvoie sa réponse finale.
     """
-    messages: list[dict] = [{"role": "user", "content": message}]
+    contents = _history_to_contents(trim_history(history or [])) + [
+        types.Content(role="user", parts=[types.Part.from_text(text=message)])
+    ]
     tools_used: list[dict] = []
 
-    # Le system prompt et les outils sont identiques à chaque appel pour un
-    # même rôle : on les prépare une seule fois avec un point de cache.
-    cached_tools = _with_cache_breakpoint(tools)
-    cached_system = [
-        {
-            "type": "text",
-            "text": system_prompt,
-            "cache_control": {"type": "ephemeral"},
-        }
-    ]
+    declarations = to_gemini_declarations(tools)
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt + language_directive(language),
+        tools=[types.Tool(function_declarations=declarations)] if declarations else None,
+        max_output_tokens=settings.max_output_tokens,
+        # On exécute nous-mêmes les outils (accès base + user_id) : pas d'appel auto.
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    )
 
-    for _ in range(MAX_TOOL_ITERATIONS):
-        response = _client.messages.create(
-            model=settings.anthropic_model,
-            max_tokens=1024,
-            system=cached_system,
-            tools=cached_tools,
-            messages=messages,
-        )
-
-        if response.stop_reason != "tool_use":
-            final_text = "".join(
-                block.text for block in response.content if block.type == "text"
+    for turn in range(1, MAX_TOOL_ITERATIONS + 1):
+        try:
+            response = _generate(contents, config)
+        except genai_errors.APIError as exc:
+            logger.error(
+                "Gemini indisponible (modèle principal et secours) code=%s : %s",
+                getattr(exc, "code", "?"),
+                exc,
             )
-            return {"response": final_text, "tools_used": tools_used}
+            return {
+                "response": UNAVAILABLE_MESSAGE,
+                "tools_used": tools_used,
+                "ok": False,
+                "unavailable": True,  # -> HTTP 503 côté route
+            }
+
+        logger.info("tour %d/%d terminé", turn, MAX_TOOL_ITERATIONS)
+
+        if not response.candidates or response.candidates[0].content is None:
+            logger.warning("réponse Gemini vide ou bloquée (filtres de sécurité ?)")
+            # Réponse vide ou bloquée (filtres de sécurité) : pas de contenu à lire.
+            return {
+                "response": "Je n'ai pas pu générer de réponse. Reformulez votre question.",
+                "tools_used": tools_used,
+                "ok": False,
+            }
+
+        calls = response.function_calls or []
+        if not calls:
+            logger.info("réponse finale : %s", clip(response.text or ""))
+            return {"response": response.text or "", "tools_used": tools_used, "ok": True}
 
         # Le modèle veut appeler un ou plusieurs outils : on les exécute.
-        messages.append({"role": "assistant", "content": response.content})
+        # On rejoue son message tel quel (il peut contenir des signatures de réflexion).
+        contents.append(response.candidates[0].content)
 
-        tool_results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                result = _execute_tool(db, user_id, block.name, block.input)
-                tools_used.append({"name": block.name, "input": block.input})
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": json.dumps(result, default=str, ensure_ascii=False),
-                    }
+        result_parts = []
+        for call in calls:
+            args = dict(call.args or {})
+            result = _execute_tool(db, user_id, call.name, args)
+            tools_used.append({"name": call.name, "input": args})
+            result_parts.append(
+                types.Part.from_function_response(
+                    name=call.name,
+                    response={
+                        "result": _truncate(
+                            json.dumps(result, default=str, ensure_ascii=False)
+                        )
+                    },
                 )
+            )
 
-        messages.append({"role": "user", "content": tool_results})
+        contents.append(types.Content(role="user", parts=result_parts))
 
+    logger.warning("abandon : %d tours d'outils sans réponse finale", MAX_TOOL_ITERATIONS)
     return {
         "response": "Désolé, je n'ai pas réussi à traiter votre demande. Réessayez avec une question plus précise.",
         "tools_used": tools_used,
+        "ok": False,
     }

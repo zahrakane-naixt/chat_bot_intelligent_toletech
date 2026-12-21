@@ -38,7 +38,7 @@ def list_storages_in_region(db: Database, agent_id: str) -> list[dict[str, Any]]
             "reservedCapacity": 1,
             "isAvailable": 1,
         },
-    )
+    ).limit(50)  # plafond de lignes renvoyées au modèle (économie de tokens)
     results = []
     for doc in cursor:
         doc["_id"] = str(doc["_id"])
@@ -165,5 +165,6 @@ def list_disputed_reservations_in_region(
                 "disputeStatus": "$dispute.status",
             }
         },
+        {"$limit": 50},
     ]
     return list(db.reservations.aggregate(pipeline))

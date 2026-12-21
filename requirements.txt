@@ -4,4 +4,7 @@ pymongo==4.8.0
 pydantic==2.9.2
 pydantic-settings==2.5.2
 python-dotenv==1.0.1
-anthropic==0.40.0
+google-genai==1.75.0
+PyJWT==2.9.0
+python-multipart==0.0.20
+av==18.1.1
